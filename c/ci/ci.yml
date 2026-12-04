@@ -1,0 +1,217 @@
+# Runs in the private test repo seligman/human_calc_tester, which c/tools/sync_tester.py
+# fills with a copy of human_calc and this file as .github/workflows/ci.yml
+#
+# Jobs: the Python reference on three systems; the C port (DESIGN.md 12.6) with gcc and clang on
+# Linux (make: headers, stubs, third-party and import checks, tests, ASan/UBSan), MSVC x64 and
+# ARM64 on Windows (CMake: every header and the stub archive now; ARM64 builds only, there is no
+# ARM64 runner), Apple Clang on macOS and an Xcode build of the static library for iOS. The test
+# steps run whatever exists: unit tests found by glob, the runner once tests/test_runner.c is
+# there, the exact comparison with Python on the same machine once tests/py_results.py is there.
+# A commit message containing "[no mac]" skips the macOS and iOS jobs (their minutes cost 10x).
+name: ci
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  python:
+    name: python reference (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: test_cases.txt and README.md
+        shell: bash
+        run: |
+          set +e
+          python human_calc.py test > python-test.txt 2>&1
+          status=$?
+          grep -E "passed, [0-9]+ failed" python-test.txt
+          grep -E "FAILED|Traceback|Error" python-test.txt | head -100
+          exit $status
+      - name: Python results on this platform (DESIGN.md 13.2)
+        if: hashFiles('c/tests/py_results.py') != ''
+        shell: bash
+        run: python c/tests/py_results.py --out py-results.jsonl
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: python-test-${{ matrix.os }}
+          path: |
+            python-test.txt
+            py-results.jsonl
+          if-no-files-found: ignore
+
+  c-linux:
+    name: C linux (${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
+    runs-on: ubuntu-latest
+    env:
+      MAKEFLAGS: -j4
+      MK: make -C c BUILD=build/ci CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Leave out the runner until the engine exists
+        run: if [ ! -f c/src/calc.c ]; then echo "NO_RUNNER=RUNNER=" >> "$GITHUB_ENV"; fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Headers, stubs, syntax
+        run: $MK check-headers stubs check-syntax
+      - name: Library and programs
+        run: $MK all
+      - name: Third-party, import and argument order checks
+        run: $MK check-third-party check-imports check-arg-order check-escapes
+      - name: Generated tables are current
+        if: hashFiles('c/tools/gen_tables.py') != ''
+        run: $MK gen-check
+      - name: Namespace check (once src/hc_namespace.h is generated)
+        run: |
+          if grep -q '^#define [A-Za-z_][A-Za-z0-9_]* hc__' c/src/hc_namespace.h; then $MK namespace-check
+          else echo "::notice::src/hc_namespace.h is still the placeholder; namespace-check skipped"; fi
+      - name: Tests
+        run: $MK $NO_RUNNER test
+      - name: ctypes binding (API level 2 included)
+        run: HC_LIB=$PWD/c/build/ci/libhuman_calc.so python3 -B c/python/test_hc_ctypes.py
+      - name: ASan and UBSan (with -fsigned-char)
+        run: $MK $NO_RUNNER asan
+      - name: Format check
+        if: matrix.cc == 'clang'
+        continue-on-error: true
+        run: |
+          cf=$(command -v clang-format || command -v clang-format-18 || echo clang-format)
+          $MK format-check CLANG_FORMAT=$cf
+
+  c-windows:
+    name: C windows MSVC (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Win32 runs on the x64 runner; ARM64 only builds (no ARM64 runner)
+        arch: [x64, Win32, ARM64]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Win32 tests against a 32-bit Python, on the same C runtime (math functions) as the build;
+      # the vector scripts leave out what a 32-bit Python does differently (vecutil.PY64)
+      - uses: actions/setup-python@v7
+        if: matrix.arch == 'Win32'
+        id: py32
+        with:
+          python-version: "3.12"
+          architecture: x86
+      - uses: actions/setup-python@v7
+        id: py64
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Python results on this platform (DESIGN.md 13.2)
+        if: matrix.arch != 'ARM64' && hashFiles('c/tests/py_results.py') != ''
+        shell: bash
+        run: |
+          py=python
+          if [ "${{ matrix.arch }}" = Win32 ]; then py="${{ steps.py32.outputs.python-path }}"; fi
+          "$py" c/tests/py_results.py --out py-results.jsonl
+      - name: Configure
+        shell: bash
+        run: |
+          extra=""
+          if [ -f py-results.jsonl ]; then extra="-DHC_PY_RESULTS=$PWD/py-results.jsonl"; fi
+          py="${{ steps.py64.outputs.python-path }}"
+          if [ "${{ matrix.arch }}" = Win32 ]; then py="${{ steps.py32.outputs.python-path }}"; fi
+          cmake -S c -B build -A ${{ matrix.arch }} -DHC_TESTS=ON -DHC_CHECK_HEADERS=ON \
+            "-DPython3_EXECUTABLE=$py" $extra
+      - name: Build Debug (headers, stubs, library, tests)
+        run: cmake --build build --config Debug --parallel 4
+      - name: Build Release
+        run: cmake --build build --config Release --parallel 4
+      - name: Vectors
+        if: matrix.arch != 'ARM64'
+        run: cmake --build build --config Release --target hc_vectors
+      - name: Stub link check
+        if: matrix.arch != 'ARM64'
+        run: build\Release\stub_link_check.exe
+      - name: Level 2 struct layout as ctypes sees it (docs/api_v2.md)
+        if: matrix.arch != 'ARM64'
+        shell: bash
+        run: |
+          py="${{ steps.py64.outputs.python-path }}"
+          if [ "${{ matrix.arch }}" = Win32 ]; then py="${{ steps.py32.outputs.python-path }}"; fi
+          "$py" -B c/python/test_hc_ctypes.py TestLayout
+      - name: Tests (Release, then Debug)
+        if: matrix.arch != 'ARM64'
+        run: |
+          $skip = if (Test-Path c/src/calc.c) { @() } else { @("-E", "^runner") }
+          ctest --test-dir build -C Release --output-on-failure @skip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build -C Debug --output-on-failure @skip
+
+  c-macos:
+    name: C macos (Apple Clang)
+    if: ${{ !contains(github.event.head_commit.message, '[no mac]') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Python results on this platform (DESIGN.md 13.2)
+        if: hashFiles('c/tests/py_results.py') != ''
+        run: python c/tests/py_results.py --out py-results.jsonl
+      - name: Configure
+        run: |
+          extra=""
+          if [ -f py-results.jsonl ]; then extra="-DHC_PY_RESULTS=$PWD/py-results.jsonl"; fi
+          cmake -S c -B build -DCMAKE_BUILD_TYPE=Release -DHC_TESTS=ON -DHC_CHECK_HEADERS=ON $extra
+          cmake -S c -B build-debug -DCMAKE_BUILD_TYPE=Debug -DHC_TESTS=ON
+      - name: Build
+        run: |
+          cmake --build build --parallel 4
+          cmake --build build-debug --parallel 4
+      - name: Vectors
+        run: cmake --build build --target hc_vectors
+      - name: Level 2 struct layout as ctypes sees it (docs/api_v2.md)
+        run: python -B c/python/test_hc_ctypes.py TestLayout
+      - name: Tests
+        run: |
+          skip=""; [ -f c/src/calc.c ] || skip="-E ^runner"
+          build/stub_link_check
+          ctest --test-dir build --output-on-failure $skip
+          cp -R build/vectors build-debug/vectors 2>/dev/null || true
+          ctest --test-dir build-debug --output-on-failure $skip
+
+  c-ios:
+    name: C iOS (Xcode, static library)
+    if: ${{ !contains(github.event.head_commit.message, '[no mac]') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Configure
+        run: >
+          cmake -S c -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS
+          -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          -DHC_TESTS=OFF -DHC_CHECK_HEADERS=ON
+      - name: Build (device SDK, Debug and Release)
+        run: |
+          cmake --build build-ios --config Debug -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+          cmake --build build-ios --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO

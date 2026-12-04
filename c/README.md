@@ -9,18 +9,20 @@ text, and keeps the same variables, `last` and running total.
   run on separate threads.
 - Third-party code, all permissive and vendored in `third_party/`: libtommath (Unlicense),
   PCRE2 (BSD-3-Clause), Ryu (Boost 1.0). Notices for app bundles: `THIRD_PARTY_NOTICES.md`.
-- `DESIGN.md` is the architecture; `PORTING.md` is how to carry a Python change over.
+- `PORTING.md` is how to carry a Python change over.
 
 ## Building
 
-Linux development build (library, CLI, test runner):
+Linux development build (library, CLI, test runner), run from `c/`. The shared library is
+linked with GNU ld options, so on macOS and Windows use CMake instead.
 
-    make -j8                 # build/libhuman_calc.a, .so, build/hc, build/hc_test,
+    make -j4                 # build/libhuman_calc.a, .so, build/hc, build/hc_test,
                              # build/bridge_example
-    make test                # unit tests, the 1,245 test_cases.txt lines, Python-vs-C corpus
+    make test                # unit tests, test_cases.txt and the top-level README's
+                             # examples, the Python-vs-C corpus
     make asan                # the same under ASan + UBSan
 
-CMake, for Visual Studio, Xcode or anything else:
+CMake, run from the repository root, for Visual Studio, Xcode or anything else:
 
     cmake -S c -B build-msvc -A x64 && cmake --build build-msvc --config Release
     cmake -S c -B build-mac -G Xcode && cmake --build build-mac --config Release
@@ -28,6 +30,20 @@ CMake, for Visual Studio, Xcode or anything else:
     cmake --build build-ios --config Release -- -sdk iphoneos
 
 Options: `-DHC_SHARED=ON` for a DLL/dylib, `-DHC_TESTS=ON` for the tests and the CLI.
+
+The tests need Python 3.12, the reference Python, and its vector files, which are a separate
+target. Without the vectors, `ctest` skips most of the unit tests and still reports 100%
+passed:
+
+    cmake -S c -B build -DHC_TESTS=ON && cmake --build build
+    cmake --build build --target hc_vectors
+    ctest --test-dir build
+
+The vectors record what Python's math library returns, so they have to come from a Python
+built for the same CPU as the library. On a Mac with both an Intel (`/usr/local`) and an Apple
+silicon (`/opt/homebrew`) Python 3.12, CMake can pick the Intel one, and then `test_function`
+and `test_numbers` fail by one bit in the last place. Pass
+`-DPython3_EXECUTABLE=/opt/homebrew/bin/python3.12` to avoid that.
 
 To use another build system, build the library as its own static-library target (not as files
 added to the app target), from these sources: `src/*.c`, `src/rt/*.c`, `src/gen/*.c` and
@@ -102,7 +118,7 @@ int main(void)
   `hc_token t{}; t.struct_size = static_cast<uint32_t>(sizeof t);` (the C examples' `= {0}`
   warns under `-Wextra` in C++).
 
-## Tokens, variables, state and units (API level 2)
+## Tokens, variables, state and units
 
 A GUI app needs more than the result text: the number and the unit apart, the date fields, the
 variables for chips, whether there is a previous answer, partial resets, and the unit table.
@@ -194,7 +210,7 @@ int main(void)
   `human_calc.h`. `make test` runs it. From Python, `python/hc_ctypes.py` has
   `calc_tokens()`, `variables()`, `last()`, `total_count()`, `reset_parts()` and `units()`.
 
-## Keeping state, and reading the running total (API level 3)
+## Keeping state, and reading the running total
 
 Showing the total used to mean running "sum", which moves `last` to the total, and a preview
 while the user types changed the variables and the total. API level 3 (`hc_api_level() >= 3`)
@@ -253,7 +269,10 @@ int main(void)
 
 ## Testing against Python
 
-- `build/hc_test --root ..` runs `test_cases.txt` and the README examples like
+These run from `c/`. The library is `libhuman_calc.dylib` on macOS and `human_calc.dll` on
+Windows.
+
+- `build/hc_test --root ..` runs `test_cases.txt` and the top-level README's examples like
   `python3 human_calc.py test`, on a live engine and on one restored from the saved state.
 - `HC_LIB=build/libhuman_calc.so python3 tools/hc_diff.py -e "line" ...` runs lines through
   both engines side by side and marks any difference; `tests/corpus/regress.txt` is a corpus
